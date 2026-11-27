@@ -1,8 +1,9 @@
-{ config, lib, ... }:
+{ config, lib, pkgs, ... }:
 
 let
   inherit (lib)
   attrsToList
+  attrValues
   dropEnd
   filter
   findFirst
@@ -39,6 +40,7 @@ in {
           device = mkStrOption "btrfs device";
           subvol = mkStrOption "btrfs subvol";
           mntPoint = mkStrOption "mntpoint of device (needed for file fuse mounts)";
+          snapshotDir = mkStrOption "device dir for snapshotting origins";
           mntOptions = mkOption {
             type = listOf str;
             description = "btrfs mount options";
@@ -50,6 +52,8 @@ in {
               options = {
                 path = mkStrOption "path of origin";
                 label = mkStrOption "label of origin";
+                subvol = mkStrOption "subvol for snapshotting purposes";
+                snapshot = mkEnableOption "whether this origin should be automatically snapshotted";
               };
             });
           };
@@ -151,6 +155,55 @@ in {
           (map (x: "d ${x} 0755 ${userConf.username} users - -"))
         ]))
         flatten
+      ];
+
+      # snapshotting
+      systemd.services = pipe cfg.devices [
+        (map (device: pipe device.origins [
+          (filter (origin: origin.snapshot))
+          (map (origin: {
+            name = "impermanence-subvolumes-snapshot-${origin.label}";
+            value = {
+              description = "impermanence-subvolume service to snapshot origin ${origin.label}";
+              wantedBy = [ "local-fs-pre.target" ];
+              before = [ "local-fs-pre.target" ];
+              unitConfig = {
+                DefaultDependencies = false;
+                ConditionPathIsMountPoint = device.mntPoint;
+              };
+              serviceConfig.Type = "oneshot";
+              path = attrValues {
+                inherit (pkgs)
+                btrfs-progs
+                coreutils
+                dateutils
+                gawk
+                gnugrep;
+              };
+              script = ''
+                ts="$(date +%Y-%m-%d-%H-%M-%S)"
+                src="${device.mntPoint}/${origin.subvol}"
+                dst="${device.mntPoint}/${device.snapshotDir}/${origin.label}-$ts"
+
+                btrfs subvolume snapshot "$src" "$dst"
+
+                btrfs subvolume list ${device.mntPoint} \
+                | awk '{print $9}' \
+                | grep -e '^${origin.subvol}/' \
+                | sort \
+                | while read subvol
+                do
+                  path="''${subvol#${origin.subvol}/}"
+                  # nested subvolume mountpoints are directories. remove them before snapshotting
+                  rmdir "$dst/$path"
+                  btrfs subvolume snapshot "$src/$path" "$dst/$path"
+                done
+              '';
+            };
+          }))
+        ]))
+        flatten
+        listToAttrs
       ];
     }
     (opt {
