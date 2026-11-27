@@ -30,6 +30,11 @@ let
     inherit description;
     type = types.str;
   };
+  mkDisableOption = description: mkOption {
+    inherit description;
+    type = types.bool;
+    default = true;
+  };
 in {
   options.environment.impermanence-subvolumes = {
     enable = mkEnableOption "impermanence-subvolumes";
@@ -54,6 +59,17 @@ in {
                 label = mkStrOption "label of origin";
                 subvol = mkStrOption "subvol for snapshotting purposes";
                 snapshot = mkEnableOption "whether this origin should be automatically snapshotted";
+                cleanSnapshots = mkDisableOption ''
+                  automatically delete old snapshots on boot.
+                  Looks for snapshots that have not been renamed from the set format (see dateSnapshots)
+                  Rename snapshots you want to keep.
+                '';
+                dateSnapshots = mkEnableOption ''
+                  If true, snapshot names will be:
+                  "''${origin.label}-YYYY-MM-DD-HH-MM-SS"
+                  If false: snapshot names will simply be:
+                  "''${origin.label}"
+                '';
               };
             });
           };
@@ -181,13 +197,34 @@ in {
                 gnugrep;
               };
               script = ''
-                ts="$(date +%Y-%m-%d-%H-%M-%S)"
+                snapshotDest="${device.mntPoint}/${device.snapshotDir}"
                 src="${device.mntPoint}/${origin.subvol}"
-                dst="${device.mntPoint}/${device.snapshotDir}/${origin.label}-$ts"
+
+                ${if origin.dateSnapshots then ''
+                  ts="$(date +%Y-%m-%d-%H-%M-%S)"
+                  dst="$snapshotDest/${origin.label}-$ts"
+                '' else ''
+                  dst="$snapshotDest/${origin.label}"
+                ''}
+
+                ${if origin.cleanSnapshots then ''
+                  btrfs subvolume list "$snapshotDest" -os \
+                  | awk '{print $14}' \
+                  ${if origin.dateSnapshots then
+                    "| grep -E '^${device.snapshotDir}/${origin.label}-[0-9]{4}-[0-9]{2}-[0-9]{2}-[0-9]{2}-[0-9]{2}-[0-9]{2}$' \\"
+                  else
+                    "| grep -E '^${device.snapshotDir}/${origin.label}$' \\"
+                  }
+                  | sort \
+                  | while read snapshot
+                  do
+                    btrfs subvolume delete -R "${device.mntPoint}/$snapshot"
+                  done
+                '' else ""}
 
                 btrfs subvolume snapshot "$src" "$dst"
 
-                btrfs subvolume list ${device.mntPoint} \
+                btrfs subvolume list "${device.mntPoint}" \
                 | awk '{print $9}' \
                 | grep -e '^${origin.subvol}/' \
                 | sort \
