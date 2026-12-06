@@ -27,15 +27,59 @@ let
   configPath = [ "environment" "impermanence-subvolumes" ];
   cfg = getAttrFromPath configPath config;
   opt = setAttrByPath configPath;
+
+
+  # lib helpers
+
   mkStrOption = description: mkOption {
     inherit description;
     type = types.str;
   };
+
   mkDisableOption = description: mkOption {
     inherit description;
     type = types.bool;
     default = true;
   };
+
+  safePathString = replaceStrings [ "/" ] [ "-" ];
+
+
+  # data helpers
+
+  userConfs = if (hasAttr "home-manager" config) then pipe config.home-manager.users [
+    attrsToList
+    (filter (user: hasAttr "environment" user.value))
+    (filter (user: hasAttr "impermanence-subvolumes" user.value.environment))
+    (filter (user: user.value.environment.impermanence-subvolumes.enable))
+    (map (user: {
+      username = user.name;
+      paths = user.value.environment.impermanence-subvolumes.paths;
+    }))
+  ] else [];
+
+  originDeviceInfos = pipe cfg.devices [
+    (map (device: map (origin: {
+      inherit device origin;
+    }) device.origins))
+    flatten
+  ];
+
+
+  # data lib helpers
+
+  filterMapPathsToAttrs = filterfn: mapfn: pipe cfg.paths [
+    (filter filterfn)
+    (map (path: let
+      originDeviceInfo = findFirst (x: x.origin.label == path.origin) null originDeviceInfos;
+    in mapfn path originDeviceInfo.origin originDeviceInfo.device))
+    listToAttrs
+  ];
+
+  mapDevicesToAttrs = mapfn: pipe cfg.devices [
+    (map mapfn)
+    listToAttrs
+  ];
 in {
   options.environment.impermanence-subvolumes = {
     enable = mkEnableOption "impermanence-subvolumes";
@@ -102,64 +146,37 @@ in {
       default = [];
     };
   };
-  config = let
-    userConfs = if (hasAttr "home-manager" config) then pipe config.home-manager.users [
-      attrsToList
-      (filter (user: hasAttr "environment" user.value))
-      (filter (user: hasAttr "impermanence-subvolumes" user.value.environment))
-      (filter (user: user.value.environment.impermanence-subvolumes.enable))
-      (map (user: {
-        username = user.name;
-        paths = user.value.environment.impermanence-subvolumes.paths;
-      }))
-    ] else [];
-  in mkIf cfg.enable (mkMerge [
+  config = mkIf cfg.enable (mkMerge [
     {
       fileSystems = mkMerge [
-        (pipe cfg.devices [
-          (map (device: {
-            name = device.mntPoint;
-            value = {
-              inherit (device) device;
-              fsType = "btrfs";
-              neededForBoot = true;
-              options = device.mntOptions ++ [ "subvol=${device.subvol}" ];
-            };
-          }))
-          listToAttrs
-        ])
-        (pipe cfg.paths [
-          (filter (path: !path.copyFile))
-          (map (path: let
-            origins = pipe cfg.devices [
-              (map (device: map (origin: {
-                inherit (device) device mntOptions mntPoint subvol;
-                inherit (origin) path label;
-              }) device.origins))
-              flatten
-            ];
-            origin = findFirst (x: x.label == path.origin) null origins;
-          in {
-            name = path.path;
-            value = if path.file then {
-              device = let
-                fixedPath = if origin.path == "" then "" else "/${origin.path}";
-              in "${origin.mntPoint}${fixedPath}${path.path}";
-              fsType = "auto";
-              depends = [ origin.mntPoint ];
-              neededForBoot = path.neededForBoot;
-              options = [ "bind" ];
-            } else {
-              device = origin.device;
-              fsType = "btrfs";
-              neededForBoot = path.neededForBoot;
-              options = let
-                subvolRoot = if origin.subvol == "/" then "" else "${origin.subvol}/";
-              in origin.mntOptions ++ [ "subvol=${subvolRoot}${origin.path}${path.path}" ];
-            };
-          }))
-          listToAttrs
-        ])
+        (mapDevicesToAttrs (device: {
+          name = device.mntPoint;
+          value = {
+            inherit (device) device;
+            fsType = "btrfs";
+            neededForBoot = true;
+            options = device.mntOptions ++ [ "subvol=${device.subvol}" ];
+          };
+        }))
+        (filterMapPathsToAttrs (path: !path.copyFile) (path: origin: device: {
+          name = path.path;
+          value = if path.file then {
+            device = let
+              fixedPath = if origin.path == "" then "" else "/${origin.path}";
+            in "${device.mntPoint}${fixedPath}${path.path}";
+            fsType = "auto";
+            depends = [ device.mntPoint ];
+            neededForBoot = path.neededForBoot;
+            options = [ "bind" ];
+          } else {
+            device = device.device;
+            fsType = "btrfs";
+            neededForBoot = path.neededForBoot;
+            options = let
+              subvolRoot = if origin.subvol == "/" then "" else "${device.subvol}/";
+            in device.mntOptions ++ [ "subvol=${subvolRoot}${origin.path}${path.path}" ];
+          };
+        }))
       ];
 
       # make sure home folder mountpoint parent folders have correct permissions
@@ -180,42 +197,29 @@ in {
       ];
 
       # copyFile paths
-      systemd.services = (pipe cfg.paths [
-        (filter (path: path.copyFile))
-        (map (path: let
-          origins = pipe cfg.devices [
-            (map (device: map (origin: {
-              inherit (device) device mntOptions mntPoint subvol;
-              inherit (origin) path label;
-            }) device.origins))
-            flatten
-          ];
-          origin = findFirst (x: x.label == path.origin) null origins;
+      systemd.services = filterMapPathsToAttrs (path: path.copyFile) (path: origin: device: {
+        name = "impermanence-subvolumes-copyFile-${safePathString path.path}";
+        value = let
+          fixedPath = if origin.path == "" then "" else "/${origin.path}";
+          fileLocation = "${device.mntPoint}${fixedPath}${path.path}";
         in {
-          name = "impermanence-subvolumes-copyFile-${replaceStrings ["/"] ["-"] path.path}";
-          value = let
-            fixedPath = if origin.path == "" then "" else "/${origin.path}";
-            fileLocation = "${origin.mntPoint}${fixedPath}${path.path}";
-          in {
-            description = "impermanence-subvolume copyFile service for ${path.path}";
-            after = [ "local-fs.target" ];
-            before = [ "sysinit.target" ];
-            wantedBy = [ "sysinit.target" ];
-            unitConfig = {
-              DefaultDependencies = false;
-            };
-            serviceConfig = {
-              Type = "oneshot";
-              RemainAfterExit = true;
-            };
-            path = [ pkgs.coreutils ];
-            script = ''
-              cp -P ${fileLocation} ${path.path}
-            '';
+          description = "impermanence-subvolume copyfile service for ${fileLocation}";
+          after = [ "local-fs.target" ];
+          before = [ "sysinit.target" ];
+          wantedBy = [ "sysinit.target" ];
+          unitConfig = {
+            DefaultDependencies = false;
           };
-        }))
-        listToAttrs
-      ]);
+          serviceConfig = {
+            Type = "oneshot";
+            RemainAfterExit = true;
+          };
+          path = [ pkgs.coreutils ];
+          script = ''
+            cp -P ${fileLocation} ${path.path}
+          '';
+        };
+      });
 
     } {
       # snapshotting
