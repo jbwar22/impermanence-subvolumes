@@ -21,6 +21,10 @@ in {
             description = "path";
           };
           file = mkEnableOption "is the path a file rather than a dir";
+          copyFile = mkEnableOption ''
+            whether to copy the file instead of binding. updates need to be manually saved to origin.
+            only use with files.
+          '';
           origin = mkOption {
             type = nullOr str;
             description = "origin of path";

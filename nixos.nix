@@ -18,6 +18,7 @@ let
   mkMerge
   mkOption
   pipe
+  replaceStrings
   setAttrByPath
   splitString
   typeOf
@@ -85,6 +86,10 @@ in {
         options = {
           path = mkStrOption "path";
           file = mkEnableOption "is the path a file rather than a dir";
+          copyFile = mkEnableOption ''
+            whether to copy the file instead of binding. updates need to be manually saved to origin.
+            only use with files.
+          '';
           origin = mkOption {
             type = types.str;
             description = "origin of path";
@@ -124,6 +129,7 @@ in {
           listToAttrs
         ])
         (pipe cfg.paths [
+          (filter (path: !path.copyFile))
           (map (path: let
             origins = pipe cfg.devices [
               (map (device: map (origin: {
@@ -173,6 +179,45 @@ in {
         flatten
       ];
 
+      # copyFile paths
+      systemd.services = (pipe cfg.paths [
+        (filter (path: path.copyFile))
+        (map (path: let
+          origins = pipe cfg.devices [
+            (map (device: map (origin: {
+              inherit (device) device mntOptions mntPoint subvol;
+              inherit (origin) path label;
+            }) device.origins))
+            flatten
+          ];
+          origin = findFirst (x: x.label == path.origin) null origins;
+        in {
+          name = "impermanence-subvolumes-copyFile-${replaceStrings ["/"] ["-"] path.path}";
+          value = let
+            fixedPath = if origin.path == "" then "" else "/${origin.path}";
+            fileLocation = "${origin.mntPoint}${fixedPath}${path.path}";
+          in {
+            description = "impermanence-subvolume copyFile service for ${path.path}";
+            after = [ "local-fs.target" ];
+            before = [ "sysinit.target" ];
+            wantedBy = [ "sysinit.target" ];
+            unitConfig = {
+              DefaultDependencies = false;
+            };
+            serviceConfig = {
+              Type = "oneshot";
+              RemainAfterExit = true;
+            };
+            path = [ pkgs.coreutils ];
+            script = ''
+              cp -P ${fileLocation} ${path.path}
+            '';
+          };
+        }))
+        listToAttrs
+      ]);
+
+    } {
       # snapshotting
       systemd.services = pipe cfg.devices [
         (map (device: pipe device.origins [
